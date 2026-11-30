@@ -49,7 +49,9 @@ if (( size == 0 || size > MAX_BYTES )); then
 fi
 git -C "$ROOT" bundle verify "$bundle"
 log info deploy.fast_forward
-git -C "$ROOT" pull --ff-only "$bundle" main
+# Checked-out source must stay world-readable: non-root containers read bind mounts
+# and build contexts. Secrets keep their own 0700/0644 modes from bootstrap.sh.
+(umask 022 && git -C "$ROOT" pull --ff-only "$bundle" main)
 
 # Read data, never execute .env contents. deploy-vps.sh writes bare host values.
 SITE_ADDRESS=''
