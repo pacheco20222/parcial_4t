@@ -95,7 +95,14 @@ class Runtime:
                 or device is None
                 or device.point_id != payload.point_id
             ):
-                event("telemetry.topic_mismatch", device_id=payload.device_id, point_id=payload.point_id)
+                # The broker ACL authenticates the topic owner; the payload deviceId is attacker-controlled,
+                # so SIEM/SOAR attribution (SR-04 quarantine) must key on the topic, never on the claim.
+                event(
+                    "telemetry.topic_mismatch",
+                    device_id=topic.split("/")[3] if topic.count("/") == 4 else "unknown",
+                    claimed_device_id=payload.device_id,
+                    point_id=payload.point_id,
+                )
                 return
             point = await db.get(MonitoringPoint, payload.point_id)
             assert point is not None
@@ -186,7 +193,9 @@ class Runtime:
             )
             await self.status_changed(db, point, old, payload.water_depth_cm, now)
             event("telemetry.ingested", device_id=device.id, point_id=point.id)
-            if flag == "suspect":
+            # Quarantined readings are already logged as soar.reading_quarantined; re-emitting them as
+            # suspect would keep SR-05 firing for the whole quarantine.
+            if flag == "suspect" and not quarantined:
                 event("telemetry.suspect_reading", device_id=device.id, point_id=point.id)
 
     async def mqtt_loop(self) -> None:

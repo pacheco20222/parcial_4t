@@ -248,3 +248,13 @@ async def test_quarantined_reading_stored_without_status_change(setup_runtime):
     assert await redis.xlen("stream:point-status") == 0
     assert (await redis.hgetall("latest:P01"))["qualityFlag"] == "suspect"
     log.assert_any_call("soar.reading_quarantined", device_id="DEV-P01-A", point_id="P01")
+    assert "telemetry.suspect_reading" not in [call.args[0] for call in log.call_args_list]
+
+
+async def test_topic_mismatch_attributes_authenticated_topic_owner(setup_runtime):
+    runtime, _, _, _ = setup_runtime
+    with patch("telemetry_service.runtime.event") as log:
+        await runtime.ingest("merida/flood/P02/DEV-P02-A/telemetry", payload(deviceId="DEV-P01-A"))
+    log.assert_called_once_with(
+        "telemetry.topic_mismatch", device_id="DEV-P02-A", claimed_device_id="DEV-P01-A", point_id="P01"
+    )
