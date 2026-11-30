@@ -16,7 +16,7 @@
 2. Validates, stores and processes it, emulating municipal **ERP/MES** logic (alerts → work orders → crews → resolution).
 3. Shows a **real-time, mobile-responsive dashboard** (municipal view + citizen view).
 4. Is protected by a **Zero Trust / IDMZ** network design and produces logs consumed by **SIEM detection rules**.
-5. Is split into **two microservices** (C# + Python) that communicate through events.
+5. Is split into **two domain microservices** (C# + Python) plus a SOAR responder that communicate through events.
 6. Is built, tested and scanned by **GitHub Actions CI**.
 
 **Deployment:** local Docker Compose for development; a single Hostinger VPS (IaaS) for the presentation (§13).
@@ -154,7 +154,8 @@ Rules: **no service reads another service's schema** (enforced by DB grants). Cr
 | `simulator` | 5 virtual stations, scenarios (dry / light rain / storm / sensor fault) | No |
 | `citizen-bot` | Simulated citizens: public point status → severity-weighted, rate-bounded reports; same simulator image, no secrets | No |
 | `telemetry-service` | MQTT ingest → validate → dedup → persist → Redis latest → status machine → events; REST for points/readings/KPIs; hourly Open-Meteo pull | Only via Caddy |
-| `ops-service` | Auth (issues JWT), ERP/MES module, stream consumer, SignalR hub, audit | Only via Caddy |
+| `ops-service` | Auth (issues JWT), ERP/MES module, stream consumer, SignalR hub, audit, SOAR IP enforcement | Only via Caddy |
+| `soar-service` | Authenticated Grafana webhook → validated Redis containment keys + incident stream | No (internal webhook only) |
 | `redis` | Streams, pub/sub, SignalR backplane, cache, rate limits, dedup | No |
 | `postgres` | System of record, TimescaleDB hypertable for readings | No |
 | `promtail`/`loki`/`grafana` | Log collection, SIEM detection rules, SOC dashboard | Grafana only via Caddy, admin-only |
@@ -221,6 +222,7 @@ flowchart LR
 | caddy | ✔ | ✔ (to services) | | | | ✔ (to grafana) |
 | telemetry-service | | ✔ | ✔ | ✔ | | |
 | ops-service | | ✔ | ✔ | | | |
+| soar-service | | ✔ (Redis) | | | | ✔ (Grafana webhook) |
 | redis | | ✔ | | | | |
 | postgres | | | ✔ | | | |
 | mosquitto | | | | ✔ | ✔ | |
@@ -244,9 +246,10 @@ flowchart LR
 | F6 | simulator | mosquitto | 8883/TCP MQTT+TLS | Publish telemetry |
 | F7 | telemetry-service | mosquitto | 8883/TCP MQTT+TLS | Subscribe telemetry |
 | F8 | telemetry-service, ops-service | postgres | 5432/TCP | Persistence (own schema only) |
-| F9 | telemetry-service, ops-service | redis | 6379/TCP (password) | Streams, pub/sub, cache |
+| F9 | telemetry-service, ops-service, soar-service | redis | 6379/TCP (password) | Streams, pub/sub, cache |
 | F10 | telemetry-service | api.open-meteo.com | 443/TCP HTTPS | Forecast pull |
 | F11 | promtail | Docker log files | read-only mount | Log shipping |
+| F13 | grafana | soar-service | 8000/TCP HTTP (internal, bearer auth) | SIEM automated response webhook |
 | F12 (cloud, later) | admin IP only | host | 22/TCP SSH (key-only) | Administration |
 | F13 | attack-sim, attack-scheduler | mosquitto | 8883/TCP MQTT+TLS | Guarded lab SIEM scenarios, device credentials from files |
 | F14 | login-attacker | ops-service | 8080/TCP HTTP (internal) | Failed logins for nonexistent lab account; CSRF header required |
@@ -528,13 +531,13 @@ Each rule has **condition, threshold, severity and action** (rubric Excellent le
 
 | ID | Name | Condition (log source) | Threshold / window | Severity | Action |
 |---|---|---|---|---|---|
-| SR-01 | Device identity from unexpected source | Mosquitto auth success for a `DEV-*` identity where `client_ip` is not in the OT segment CIDR | 1 event | **Critical** | Alert SOC; revoke device credential; block IP; open incident. |
-| SR-02 | MQTT brute force | Mosquitto auth failures from the same IP | ≥ 5 in 60 s | High | Alert; temporary IP ban; review. |
-| SR-03 | Unauthorized topic publish | Mosquitto ACL denial (`write` to a topic not owned by the identity) | ≥ 1 in 5 min | **Critical** | Alert; disable identity; investigate compromised device. |
+| SR-01 | Device identity from unexpected source | Mosquitto auth success for a `DEV-*` identity where `client_ip` is not in the OT segment CIDR | 1 event | **Critical** | Quarantine device; block IP in Ops; open incident. |
+| SR-02 | MQTT brute force | Broker-wide Mosquitto auth failures (source IP unavailable) | ≥ 5 in 60 s | High | Open incident; operator reviews attribution. |
+| SR-03 | Unauthorized topic publish | Mosquitto ACL denial (`write` to a topic not owned by the identity) | ≥ 1 in 5 min | **Critical** | Open incident; operator investigates identity attribution. |
 | SR-04 | Telemetry spoofing / flood | Telemetry Svc: messages per device > 5/min (expected 1/min) or `deviceId` ≠ topic owner | per minute | High | Alert; quarantine readings (`suspect`); no flood alerts from them. |
-| SR-05 | Physically implausible reading | Telemetry Svc: depth jump > 30 cm in 1 min | 1 event | Medium | Flag reading; notify operator; confirmation before work order. |
-| SR-06 | Dashboard credential attack | Ops Svc login failures per IP or per account | ≥ 10 in 5 min | High | Account lockout + alert; rate-limit IP. |
-| SR-07 | Privilege misuse | Ops Svc audit: threshold change / order cancel outside 06:00–23:00 or by account < 24 h old | 1 event | Medium | Alert supervisor for review. |
+| SR-05 | Physically implausible reading | Telemetry Svc: depth jump > 30 cm in 1 min | 1 event | Medium | Quarantine device; open incident; confirmation before work order. |
+| SR-06 | Dashboard credential attack | Ops Svc login failures per IP or per account | ≥ 10 in 5 min | High | Block attributed IP in Ops; incident; Identity enforces account lockout. |
+| SR-07 | Privilege misuse | Ops Svc audit: threshold change / order cancel outside 06:00–23:00 or by account < 24 h old | 1 event | Medium | Open incident; supervisor reviews. |
 
 ### Example rule in structured form (Sigma-style)
 
@@ -566,6 +569,37 @@ mitre_attack:
   - T1021   # Remote Services
 ```
 
+### SOAR playbook (automated response)
+
+Grafana sends firing alerts to `soar-service` over an internal bearer-authenticated
+webhook. SR-01 quarantines the attributed device and blocks its IP; SR-04/SR-05
+quarantine the device; SR-06 blocks attributed IPs, while account lockout remains
+ASP.NET Identity's responsibility. SR-02/SR-03/SR-07 open incidents only because
+safe automatic attribution is unavailable. Every recognized firing rule writes an
+incident; unknown rules and resolved alerts execute no actions.
+
+```mermaid
+flowchart LR
+    loki[(Loki)] --> rule[Grafana rule SR-01..07]
+    rule --> webhook[Webhook: bearer auth]
+    webhook --> soar[soar-service: validate + deduplicate]
+    soar --> redis[(Redis containment keys)]
+    redis --> ops[ops-service: block IP, 403]
+    redis --> tel[telemetry-service: quarantine readings]
+    soar --> incidents[(Redis incident stream)]
+    ops & tel & incidents --> panel[Grafana SOAR panel via service logs]
+```
+
+Containment TTLs default to 900 s (`SOAR_BLOCK_TTL_SECONDS`,
+`SOAR_QUARANTINE_TTL_SECONDS`); alert fingerprint + startsAt deduplication lasts
+3600 s. Protected CIDRs default to
+`172.30.30.10/32,172.30.50.0/24,127.0.0.0/8`; loopback and unspecified IPs are also
+refused. Protecting Caddy avoids locking out every dashboard user. Quarantined
+readings remain stored as `suspect` and never change point status. Ops skips
+health/readiness checks and fails open during Redis outages for availability.
+MQTT credential revocation is not automated; containment is enforced at telemetry
+ingest, not by the broker. Details: [docs/siem-rules.md](docs/siem-rules.md).
+
 ### SOC workflow
 
 ```mermaid
@@ -574,7 +608,8 @@ flowchart LR
     loki --> rules{Grafana alert<br/>rules SR-01..07}
     rules -- match --> notify[Notify SOC<br/>Grafana contact point]
     notify --> triage[Triage in Grafana]
-    triage --> contain[Contain: revoke credential,<br/>block IP, quarantine data]
+    notify --> contain[Automated containment:<br/>block IP in Ops, quarantine data]
+    triage --> contain
     contain --> report[Incident record + lessons]
 ```
 
@@ -681,4 +716,4 @@ parcial_4t/
 - [ ] Barrier analysis (technical legacy + cultural) and connected-value write-up (Topics 3.6 / 4.4).
 - [ ] Live demo script (6 min) and Q&A prep per team member.
 
-**Known limitations (accepted for Alpha, from security review):** single shared Redis password (per-service Redis ACL users = next hardening step); Grafana `/soc` reachable via gateway with admin login only (restrict by IP/VPN in cloud); access JWT stays valid ≤ 15 min after logout (stateless; refresh tokens are revoked); Promtail runs as root to read the Docker socket; SR-02 counts MQTT auth failures broker-wide (Mosquitto failure lines lack the client IP).
+**Known limitations (accepted for Alpha, from security review):** single shared Redis password (per-service Redis ACL users = next hardening step); Grafana `/soc` reachable via gateway with admin login only (restrict by IP/VPN in cloud); access JWT stays valid ≤ 15 min after logout (stateless; refresh tokens are revoked); Promtail runs as root to read the Docker socket; SR-02 counts MQTT auth failures broker-wide (Mosquitto failure lines lack the client IP); SOAR device quarantine (SR-01/04/05) suppresses status escalation from that sensor for its TTL (15 min) — by design, so spoofed data cannot raise or clear flood alerts, at the cost of a blind spot at that point that operators see as `suspect` readings on the SOC panel.

@@ -94,6 +94,7 @@ builder.Services.AddRateLimiter(o =>
 });
 var app = builder.Build();
 app.UseForwardedHeaders();
+app.UseMiddleware<SoarBlockMiddleware>();
 app.UseExceptionHandler(handler => handler.Run(async context =>
 {
     var error = context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerFeature>()?.Error;

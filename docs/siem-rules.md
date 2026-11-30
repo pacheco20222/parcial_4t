@@ -1,7 +1,7 @@
 # SIEM rules — Alpha
 
 Source: architecture §11 and contracts §§3/9. Rules evaluate every **30 s**, fire
-immediately on their threshold, and require human response. No-data is OK; query
+immediately on their threshold, and invoke the automated SOAR playbook below. No-data is OK; query
 errors remain visible. Loki labels are service/event/level/job; LogQL parses identity
 and IP from sanitized JSON. Dashboard and alerts share datasource UID `loki`.
 
@@ -48,13 +48,13 @@ SIGTERM interrupts waits.
 
 | ID | Threat | Log source | LogQL | Threshold/window | Severity | Action | MITRE ATT&CK | Lab trigger |
 |---|---|---|---|---|---|---|---|---|
-| SR-01 | Device identity from unexpected source | Mosquitto auth success | [Query](#sr-01) | 1 event / 1 min | critical | Revoke device credential; block source IP; open incident. | T1078, T1021 | `foreign_network` (valid DEV-P03-A from IDMZ). |
-| SR-02 | MQTT brute force | Mosquitto auth failure | [Query](#sr-02) | ≥5 / 60 s broker-wide | high | Review failures; temporarily ban offending IP after attribution. | T1110 | `bruteforce` (8 rejected connects). |
-| SR-03 | Unauthorized topic publish | Mosquitto ACL denial | [Query](#sr-03) | ≥1 / 5 min | critical | Disable identity after attribution; investigate compromised device. | T1565.002 | `acl_violation` (P02 publishes to P01/command). |
+| SR-01 | Device identity from unexpected source | Mosquitto auth success | [Query](#sr-01) | 1 event / 1 min | critical | Quarantine device; block source IP in Ops; open incident. | T1078, T1021 | `foreign_network` (valid DEV-P03-A from IDMZ). |
+| SR-02 | MQTT brute force | Mosquitto auth failure | [Query](#sr-02) | ≥5 / 60 s broker-wide | high | Open incident; operator reviews attribution. | T1110 | `bruteforce` (8 rejected connects). |
+| SR-03 | Unauthorized topic publish | Mosquitto ACL denial | [Query](#sr-03) | ≥1 / 5 min | critical | Open incident; operator investigates identity attribution. | T1565.002 | `acl_violation` (P02 publishes to P01/command). |
 | SR-04 | Telemetry spoofing or flood | Telemetry rate/topic events | [Query](#sr-04) | ≥1 rate/topic event / min (>5 messages/device/min) | high | Quarantine suspect readings; investigate device and topic ownership. | T1565.002, T1499 | `flood` (30 messages/10 s) or `spoof` (payload owner mismatch). |
-| SR-05 | Physically implausible reading | Telemetry suspect reading | [Query](#sr-05) | ≥1 / 1 min | medium | Notify operator; confirm measurement before opening work order. | T1565.002 | `implausible_jump`: valid DEV-P04-A sends 5 then 151 cm on its own topic, ~20 s apart. The jump and >150 cm range guard keep the second reading suspect; suspect readings never change flood status. |
-| SR-06 | Dashboard credential attack | Ops login failure | [Query](#sr-06) | ≥10 / 5 min per IP or nonempty account | high | Review lockout; rate-limit IP; investigate account compromise. | T1110 | `login_failures` via **login-attacker**: 10 failed POSTs to Ops `/auth/login`, ~3 s apart with CSRF header; fixed nonexistent `intruso@example.invalid`, stops on 429. |
-| SR-07 | Privilege misuse | Telemetry + Ops audit | [Query](#sr-07) | ≥1 / 1 min | medium | Ask supervisor to review audit event and account history. | T1078, T1098 | No current attack-sim scenario; perform privileged lab change outside hours, or emit a sanitized account-age fixture. |
+| SR-05 | Physically implausible reading | Telemetry suspect reading | [Query](#sr-05) | ≥1 / 1 min | medium | Quarantine device; open incident; operator confirms measurement. | T1565.002 | `implausible_jump`: valid DEV-P04-A sends 5 then 151 cm on its own topic, ~20 s apart. The jump and >150 cm range guard keep the second reading suspect; suspect readings never change flood status. |
+| SR-06 | Dashboard credential attack | Ops login failure | [Query](#sr-06) | ≥10 / 5 min per IP or nonempty account | high | Block attributed IP in Ops; open incident; Identity enforces account lockout. | T1110 | `login_failures` via **login-attacker**: 10 failed POSTs to Ops `/auth/login`, ~3 s apart with CSRF header; fixed nonexistent `intruso@example.invalid`, stops on 429. |
+| SR-07 | Privilege misuse | Telemetry + Ops audit | [Query](#sr-07) | ≥1 / 1 min | medium | Open incident; supervisor reviews audit event and account history. | T1078, T1098 | No current attack-sim scenario; perform privileged lab change outside hours, or emit a sanitized account-age fixture. |
 
 SR-04 uses the service's >5/device/min detection event; it does not wait for five
 additional rate-exceeded events. SR-05 intentionally includes all `suspect_reading`
@@ -92,12 +92,42 @@ are analyst guidance, not proof of an adversary technique.
   jump pair; check `telemetry.suspect_reading` and absence of attack-induced flood
   alerts. Prior login traffic may cause 429 before ten failures; the demo stops safely.
   SR-07 still requires the manual action described above.
-- `soc-alerts` contact point is provisioned with an unused loopback placeholder and
-  all-day catch-all mute. External example URL is commented. Alerts remain visible
-  in Grafana; outbound delivery and automatic bans/revocations are disabled.
 - Native nonmatching broker/database text is sanitized to `service.log`; raw lines
   are not retained, avoiding inadvertent credential/request leakage. Original raw
   container logs remain subject to host Docker log retention settings.
+
+## Automated SOAR playbook
+
+`soc-alerts` delivers firing alerts to the internal
+`http://soar-service:8000/webhooks/grafana` endpoint using a bearer token read from
+`/run/secrets/soar_webhook_token`. Delivery is live, with target-specific grouping
+(`rule_id`, `client_ip`, `device_id`, `identity`, `user`), 10 s group wait, 1 min group
+interval and 4 h repeat interval. Resolved alerts are ignored; fingerprint + startsAt
+is deduplicated in Redis for 1 h. Every recognized firing rule opens an incident in
+`stream:soar-incidents` (MAXLEN ~1000), visible through SOAR logs in the Grafana
+**SOAR — respuestas automatizadas** panel.
+
+| Rule | Automated action | Enforcement point |
+|---|---|---|
+| SR-01 | Quarantine validated `user` device; block validated `client_ip`; incident | Telemetry ingest + Ops middleware |
+| SR-04, SR-05 | Quarantine validated `device_id`; incident | Telemetry ingest stores readings as `suspect`; they never change point status |
+| SR-06 (`dimension=ip`) | Block validated `identity` IP; incident | Ops middleware returns 403 (health/readiness excluded) |
+| SR-06 (`dimension=account`) | Incident only | ASP.NET Identity already enforces account lockout |
+| SR-02, SR-03, SR-07 | Incident only; notify operator through Grafana | No safe automatic attribution; human review |
+
+IP blocks and device quarantine expire after 900 s by default, configured with
+`SOAR_BLOCK_TTL_SECONDS` and `SOAR_QUARANTINE_TTL_SECONDS`. Only device IDs matching
+`^DEV-P\d{2}-[A-Z]$` and valid IP addresses can become action keys. Loopback,
+unspecified addresses and `SOAR_PROTECTED_CIDRS` are refused and logged as
+`soar.action_skipped`. Default protected CIDRs are
+`172.30.30.10/32,172.30.50.0/24,127.0.0.0/8`: blocking Caddy's gateway IP would lock
+out every user; the monitoring network must retain access. Ops fails open on Redis
+errors to preserve dashboard availability.
+
+MQTT broker credential revocation is **not automated**. Device containment occurs
+at telemetry ingest via quarantine; IP containment applies only to Ops requests,
+not broker connections. The Sigma-style credential-revocation example below
+remains a design reference, not an implemented broker control.
 
 ## Exact provisioned queries
 

@@ -23,7 +23,7 @@ scrape_configs:
   relabel_configs:
   - source_labels:
     - __meta_docker_container_label_com_docker_compose_service
-    regex: (telemetry-service|ops-service|mosquitto|caddy|postgres)
+    regex: (telemetry-service|ops-service|soar-service|mosquitto|caddy|postgres)
     action: keep
   - source_labels:
     - __meta_docker_container_label_com_docker_compose_service
@@ -38,7 +38,7 @@ scrape_configs:
       source: level
       template: info
   - match:
-      selector: '{service=~"telemetry-service|ops-service"}'
+      selector: '{service=~"telemetry-service|ops-service|soar-service"}'
       stages:
       - json:
           expressions:
@@ -52,6 +52,12 @@ scrape_configs:
             path: path || State.path
             status: status || State.status
             account_age_seconds: account_age_seconds || State.account_age_seconds
+            rule_id: rule_id || State.rule_id || Scopes[0].rule_id
+            action: action || State.action || Scopes[0].action
+            incident_id: incident_id || State.incident_id || Scopes[0].incident_id
+            severity: severity || State.severity || Scopes[0].severity
+            ttl_seconds: ttl_seconds || State.ttl_seconds || Scopes[0].ttl_seconds
+            reason: reason || State.reason || Scopes[0].reason
   - match:
       selector: '{service="mosquitto"}'
       stages:
@@ -129,7 +135,8 @@ scrape_configs:
         (or .service "")) "event" (printf "%v" (or .event "")) "client_ip" (printf "%v" (or .client_ip "")) "client_id" (printf "%v" (or .client_id "")) "user"
         (printf "%v" (or .user "")) "device_id" (printf "%v" (or .device_id "")) "point_id" (printf "%v" (or .point_id
         "")) "path" (printf "%v" (or .path "")) "status" (printf "%v" (or .status "")) "account_age_seconds" (printf
-        "%v" (or .account_age_seconds "")) | toJson }}'
+        "%v" (or .account_age_seconds ""))
+        "rule_id" (printf "%v" (or .rule_id "")) "action" (printf "%v" (or .action "")) "incident_id" (printf "%v" (or .incident_id "")) "severity" (printf "%v" (or .severity "")) "ttl_seconds" (printf "%v" (or .ttl_seconds "")) "reason" (printf "%v" (or .reason "")) | toJson }}'
   - labels:
       event: ''
       level: ''
