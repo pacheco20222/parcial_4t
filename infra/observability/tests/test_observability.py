@@ -184,12 +184,47 @@ class ObservabilityTests(unittest.TestCase):
                 for name in ('summary', 'description', 'mitre_attack', 'response_action'):
                     self.assertTrue(rule['annotations'][name])
 
-    def test_all_notifications_muted_with_loopback_placeholder(self):
+    def test_notifications_deliver_to_authenticated_soar_webhook(self):
         c = load(ROOT / 'grafana/provisioning/alerting/contact-points.yaml')
         self.assertEqual(c['contactPoints'][0]['name'], 'soc-alerts')
-        self.assertEqual(c['contactPoints'][0]['receivers'][0]['settings']['url'], 'http://127.0.0.1:9099/disabled-soc-webhook')
-        self.assertEqual(c['policies'][0]['routes'][0]['mute_time_intervals'], ['soc-delivery-disabled'])
-        self.assertEqual(c['muteTimes'][0]['time_intervals'][0]['times'], [{'start_time': '00:00', 'end_time': '24:00'}])
+        receiver = c['contactPoints'][0]['receivers'][0]
+        self.assertTrue(receiver['disableResolveMessage'])
+        self.assertEqual(receiver['settings'], {
+            'url': 'http://soar-service:8000/webhooks/grafana',
+            'authorization_scheme': 'Bearer',
+            'authorization_credentials': '$__file{/run/secrets/soar_webhook_token}',
+            'httpMethod': 'POST',
+        })
+        self.assertEqual(c['policies'][0], {
+            'orgId': 1, 'receiver': 'soc-alerts',
+            'group_by': ['rule_id', 'client_ip', 'device_id', 'identity', 'user'],
+            'group_wait': '10s', 'group_interval': '1m', 'repeat_interval': '4h',
+        })
+        self.assertNotIn('muteTimes', c)
+        self.assertIn('soar_webhook_token', self.compose['services']['grafana']['secrets'])
+
+    def test_soar_containment_wiring_and_log_context(self):
+        service = self.compose['services']['soar-service']
+        self.assertEqual(service['networks'], ['app_net', 'mon_net'])
+        self.assertEqual(service['secrets'], ['redis_password', 'soar_webhook_token'])
+        self.assertNotIn('ports', service)
+        self.assertTrue(service['read_only'])
+        self.assertEqual(service['user'], '10001:10001')
+        scrape = self.promtail['scrape_configs'][0]
+        self.assertIn('soar-service', scrape['relabel_configs'][0]['regex'])
+        branch = next(s['match'] for s in self.stages
+                      if 'soar-service' in s.get('match', {}).get('selector', ''))
+        expressions = branch['stages'][0]['json']['expressions']
+        output = next(s['template']['template'] for s in self.stages
+                      if s.get('template', {}).get('source') == 'normalized')
+        for field in ('rule_id', 'action', 'incident_id', 'severity', 'ttl_seconds', 'reason'):
+            self.assertIn(field, expressions)
+            self.assertIn('"' + field + '"', output)
+        dashboard = json.loads((ROOT / 'grafana/dashboards/soc.json').read_text())
+        panel = next(p for p in dashboard['panels'] if p['title'] == 'SOAR — respuestas automatizadas')
+        self.assertEqual(panel['type'], 'logs')
+        self.assertEqual(panel['targets'][0]['expr'], '{service="soar-service"} |= "soar."')
+        self.assertIn('soar.request_blocked|soar.reading_quarantined', panel['targets'][1]['expr'])
 
     def test_merida_rule_uses_event_time_not_evaluation_time(self):
         expression = self.rules['rules'][6]['data'][0]['model']['expr']

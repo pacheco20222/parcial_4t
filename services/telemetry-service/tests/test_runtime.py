@@ -234,3 +234,17 @@ def test_rate_limit_env(monkeypatch):
     monkeypatch.setenv("MAX_MSGS_PER_DEVICE_PER_MIN", "0")
     with pytest.raises(ValueError):
         Settings()
+
+
+async def test_quarantined_reading_stored_without_status_change(setup_runtime):
+    runtime, db, redis, point = setup_runtime
+    await redis.set("soar:quarantine:device:DEV-P01-A", "SR-04", ex=900)
+    with patch("telemetry_service.runtime.event") as log:
+        await runtime.ingest("merida/flood/P01/DEV-P01-A/telemetry", payload(40))
+    records = [call.args[0] for call in db.add.call_args_list]
+    assert isinstance(records[0], RawReading)
+    assert isinstance(records[1], CleanReading) and records[1].quality_flag == "suspect"
+    assert point.status == "Normal"
+    assert await redis.xlen("stream:point-status") == 0
+    assert (await redis.hgetall("latest:P01"))["qualityFlag"] == "suspect"
+    log.assert_any_call("soar.reading_quarantined", device_id="DEV-P01-A", point_id="P01")

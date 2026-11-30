@@ -6,6 +6,7 @@ Single source of truth for cross-service conventions. Every service MUST follow 
 
 ```text
 services/ops-service/        ASP.NET Core (.NET 10) — Ops.sln, src/Ops.Api, tests/Ops.Api.Tests
+services/soar-service/       FastAPI (Python 3.13, uv) — automated SIEM response
 services/telemetry-service/  FastAPI (Python 3.13, uv) — src/telemetry_service/, tests/, alembic/
 simulator/                   Python (uv) — src/flood_simulator/ (simulator + attack_sim)
 infra/postgres/              init SQL (schemas, roles, timescale)
@@ -23,7 +24,7 @@ docker-compose.yml
 |---|---|
 | `postgres_password` | postgres superuser (init only) |
 | `telemetry_db_password`, `ops_db_password` | DB roles `telemetry_svc`, `ops_svc` |
-| `redis_password` | redis, both services |
+| `redis_password` | redis, telemetry, ops, soar |
 | `mqtt_telemetry_password` | MQTT user `svc-telemetry` |
 | `mqtt_devices.json` | `{"DEV-P01-A":"<pw>", ... "DEV-P05-A":"<pw>"}` — simulator |
 | `mosquitto_passwd` | hashed passwd file for mosquitto (all identities) |
@@ -31,6 +32,7 @@ docker-compose.yml
 | `jwt_private.pem` / `jwt_public.pem` | RS256: ops signs, telemetry verifies |
 | `seed_admin_password`, `seed_supervisor_password`, `seed_operator_password` | ops seed users |
 | `grafana_admin_password` | grafana |
+| `soar_webhook_token` | grafana webhook bearer auth, soar-service |
 
 Services read secrets from files mounted at `/run/secrets/<name>` (Docker secrets). Env vars carry **paths**, never secret values.
 
@@ -45,7 +47,7 @@ Services read secrets from files mounted at `/run/secrets/<name>` (Docker secret
 | `data_net` | 172.30.40.0/24 | yes |
 | `mon_net` | 172.30.50.0/24 | no |
 
-Membership per architecture.md §5. `citizen-bot` joins `app_net` only (no secrets); it calls the intentional public points/report endpoints as simulated citizens, with the required CSRF header and a minimum 150 s interval plus jitter (5 reports/10 min/IP limit). Its §9 JSON log events are `citizen_bot.report_sent`, `citizen_bot.skipped`, and `citizen_bot.error`. Gateway host port: `${GATEWAY_HTTPS_PORT:-8443}` → caddy 443.
+Membership per architecture.md §5. `soar-service` joins only `app_net` (Redis) and `mon_net` (Grafana webhook), with no host ports or gateway route. `citizen-bot` joins `app_net` only (no secrets); it calls the intentional public points/report endpoints as simulated citizens, with the required CSRF header and a minimum 150 s interval plus jitter (5 reports/10 min/IP limit). Its §9 JSON log events are `citizen_bot.report_sent`, `citizen_bot.skipped`, and `citizen_bot.error`. Gateway host port: `${GATEWAY_HTTPS_PORT:-8443}` → caddy 443.
 
 `attack-sim` (profile `demo`) and `attack-scheduler` (profile `soc-demo`, same simulator image/hardening/secrets) join **only** `ot_net` and `idmz_net`; device credentials must never be mounted in an `app_net` attack workload. Their `ATTACK_SCENARIOS` allowlist is `bruteforce,acl_violation,flood,spoof,foreign_network,implausible_jump`, used by schedule mode and `all`; explicit scenarios outside a configured allowlist are refused. MQTT files (`/run/secrets/mqtt_devices.json`, `/run/secrets/ca.crt`) are loaded only when an MQTT scenario runs.
 
@@ -74,6 +76,10 @@ Membership per architecture.md §5. `citizen-bot` joins `app_net` only (no secre
 | `latest:{pointId}` (HASH) | last clean reading fields + `status` + `updatedAt` |
 | `dedup:{messageId}` | `SET NX EX 86400` |
 | `rl:*`, `cache:kpis:*`, `forecast:{pointId}` | internal per service |
+| `soar:block:ip:{ip}` | rule ID; validated canonical IP; EX `SOAR_BLOCK_TTL_SECONDS` (default 900); ops returns 403 except health/readiness |
+| `soar:quarantine:device:{deviceId}` | rule ID; validated `DEV-Pnn-X`; EX `SOAR_QUARANTINE_TTL_SECONDS` (default 900); telemetry stores readings as `suspect` |
+| `soar:seen:*` | SHA-256 of alert fingerprint + startsAt (stable labels if fingerprint is absent); SET NX EX 3600; suppresses repeated notifications |
+| `stream:soar-incidents` | XADD field `data` = JSON `{incidentId, ruleId, severity, actions, target fields, occurredAt}`, MAXLEN ~1000 |
 
 ## 7. Auth (ops issues, both verify)
 
@@ -98,7 +104,7 @@ Membership per architecture.md §5. `citizen-bot` joins `app_net` only (no secre
 
 JSON lines to stdout: `ts` (ISO UTC), `level`, `service`, `event`, plus context (`client_ip`, `user`, `device_id`, `point_id`, `path`, `status`). Never log secrets, passwords, tokens or cookies.
 
-Event names: telemetry → `telemetry.ingested`, `telemetry.validation_failed`, `telemetry.duplicate`, `telemetry.suspect_reading`, `telemetry.rate_exceeded`, `telemetry.topic_mismatch`, `point.status_changed`, `auth.jwt_rejected`, `csrf.rejected`. ops → `auth.login_success`, `auth.login_failed`, `auth.lockout`, `auth.mfa_failed`, `auth.jwt_rejected`, `csrf.rejected`, `ratelimit.hit`, `audit.<action>` (e.g. `audit.threshold_change` is telemetry-side, `audit.workorder_cancel` ops-side), `stream.event_processed`.
+Event names: telemetry → `telemetry.ingested`, `telemetry.validation_failed`, `telemetry.duplicate`, `telemetry.suspect_reading`, `telemetry.rate_exceeded`, `telemetry.topic_mismatch`, `point.status_changed`, `auth.jwt_rejected`, `csrf.rejected`. ops → `auth.login_success`, `auth.login_failed`, `auth.lockout`, `auth.mfa_failed`, `auth.jwt_rejected`, `csrf.rejected`, `ratelimit.hit`, `audit.<action>` (e.g. `audit.threshold_change` is telemetry-side, `audit.workorder_cancel` ops-side), `stream.event_processed`. SOAR → `soar.webhook_rejected`, `soar.unknown_rule`, `soar.action_skipped`, `soar.action_executed`, `soar.incident_opened`, `soar.response_failed`; ops → `soar.request_blocked`, `soar.check_failed`; telemetry → `soar.reading_quarantined`. Action context includes `rule_id`, `action`, validated `client_ip`/`device_id`, `ttl_seconds`; incident context includes `incident_id`, `severity`.
 
 ## 10. Status / ERP rules
 

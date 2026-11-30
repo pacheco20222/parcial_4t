@@ -111,6 +111,27 @@ services:
       <<: *health
       test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5).close()"]
 
+  soar-service:
+    <<: *hardening
+    build: ./services/soar-service
+    user: "10001:10001"
+    mem_limit: 128m
+    environment:
+      REDIS_HOST: redis
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+      WEBHOOK_TOKEN_FILE: /run/secrets/soar_webhook_token
+      SOAR_BLOCK_TTL_SECONDS: ${SOAR_BLOCK_TTL_SECONDS:-900}
+      SOAR_QUARANTINE_TTL_SECONDS: ${SOAR_QUARANTINE_TTL_SECONDS:-900}
+      SOAR_PROTECTED_CIDRS: ${SOAR_PROTECTED_CIDRS:-172.30.30.10/32,172.30.50.0/24,127.0.0.0/8}
+      PYTHONDONTWRITEBYTECODE: "1"
+    secrets: [redis_password, soar_webhook_token]
+    networks: [app_net, mon_net]
+    depends_on:
+      redis: {condition: service_healthy}
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5).close()"]
+
   ops-service:
     <<: *hardening
     build: ./services/ops-service
@@ -326,7 +347,7 @@ services:
       GF_LOG_MODE: console
       GF_LOG_CONSOLE_FORMAT: json
       GF_INSTALL_PLUGINS: ""
-    secrets: [grafana_admin_password]
+    secrets: [grafana_admin_password, soar_webhook_token]
     volumes:
       - grafanadata:/var/lib/grafana
       - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -334,6 +355,7 @@ services:
     networks: [mon_net]
     depends_on:
       loki: {condition: service_healthy}
+      soar-service: {condition: service_healthy}
     healthcheck:
       <<: *health
       test: [CMD-SHELL, 'wget -q -O /dev/null http://127.0.0.1:3000/soc/api/health']
@@ -383,4 +405,5 @@ secrets:
   seed_supervisor_password: {file: ./secrets/seed_supervisor_password}
   seed_operator_password: {file: ./secrets/seed_operator_password}
   grafana_admin_password: {file: ./secrets/grafana_admin_password}
+  soar_webhook_token: {file: ./secrets/soar_webhook_token}
   gate_password_hash: {file: ./secrets/gate_password_hash}

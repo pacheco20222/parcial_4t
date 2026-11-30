@@ -185,6 +185,37 @@
         "showTime": true,
         "wrapLogMessage": true
       }
+    },
+    {
+      "id": 8,
+      "title": "SOAR — respuestas automatizadas",
+      "type": "logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service=\"soar-service\"} |= \"soar.\"",
+          "queryType": "range"
+        },
+        {
+          "refId": "B",
+          "expr": "{service=~\"ops-service|telemetry-service\",event=~\"soar.request_blocked|soar.reading_quarantined\"}",
+          "queryType": "range"
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true
+      }
     }
   ]
 }

@@ -1,5 +1,4 @@
-# External webhook intentionally disabled. Replace loopback URL, then remove mute route to enable.
-# Example only (not active): https://soc.example.invalid/webhook
+# Live internal SOAR webhook; bearer credentials come from a mounted secret file.
 apiVersion: 1
 contactPoints:
 - orgId: 1
@@ -9,23 +8,14 @@ contactPoints:
     type: webhook
     disableResolveMessage: true
     settings:
-      url: http://127.0.0.1:9099/disabled-soc-webhook
+      url: http://soar-service:8000/webhooks/grafana
+      authorization_scheme: Bearer
+      authorization_credentials: $__file{/run/secrets/soar_webhook_token}
+      httpMethod: POST
 policies:
 - orgId: 1
   receiver: soc-alerts
-  group_by:
-  - rule_id
-  group_wait: 30s
-  group_interval: 5m
+  group_by: [rule_id, client_ip, device_id, identity, user]
+  group_wait: 10s
+  group_interval: 1m
   repeat_interval: 4h
-  routes:
-  - receiver: soc-alerts
-    mute_time_intervals:
-    - soc-delivery-disabled
-muteTimes:
-- orgId: 1
-  name: soc-delivery-disabled
-  time_intervals:
-  - times:
-    - start_time: 00:00
-      end_time: '24:00'

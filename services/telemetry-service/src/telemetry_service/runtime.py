@@ -103,6 +103,7 @@ class Runtime:
             if count > self.settings.max_msgs_per_device_per_min:
                 event("telemetry.rate_exceeded", device_id=payload.device_id)
                 return
+            quarantined = bool(await self.redis.exists(f"soar:quarantine:device:{payload.device_id}"))
             key = f"dedup:{payload.message_id}"
             if not await self.redis.set(key, "1", nx=True, ex=86400):
                 event("telemetry.duplicate", device_id=payload.device_id)
@@ -127,7 +128,9 @@ class Runtime:
                 if previous and previous.water_depth_cm is not None
                 else None
             )
-            flag = quality(payload, prior, False, now)
+            flag = "suspect" if quarantined else quality(payload, prior, False, now)
+            if quarantined:
+                event("soar.reading_quarantined", device_id=payload.device_id, point_id=payload.point_id)
             db.add(
                 RawReading(
                     message_id=payload.message_id,

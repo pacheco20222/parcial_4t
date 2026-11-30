@@ -31,7 +31,7 @@ install_secret() {
 mqtt_changed=false
 for name in postgres_password telemetry_db_password ops_db_password redis_password \
   mqtt_telemetry_password seed_admin_password seed_supervisor_password \
-  seed_operator_password grafana_admin_password; do
+  seed_operator_password grafana_admin_password soar_webhook_token; do
   if needs "$name"; then
     case "$name" in
       seed_*)
