@@ -23,7 +23,7 @@ fi
 cat > .env <<EOF
 SITE_ADDRESS=${SITE_ADDRESS}
 ${net}
-GATE_MODE=on
+GATE_MODE=${GATE_MODE:-off}
 GATE_USER=${GATE_USER:-demo}
 ENVIRONMENT=prod
 COMPOSE_PROFILES=soc-demo
@@ -45,13 +45,13 @@ if [[ "$BEHIND_PROXY" == "1" ]]; then
   docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt "$ca" >/dev/null
   chmod 644 "$ca"
   docker run --rm --network merida-flood_edge_net --add-host "${SITE_ADDRESS}:${cip}" \
-    -v "$PWD:/repo:ro" -v "$ca:/ca.crt:ro" -e GATE_MODE=on -w /repo python:3.13.18-slim-trixie \
+    -v "$PWD:/repo:ro" -v "$ca:/ca.crt:ro" -e "GATE_MODE=${GATE_MODE:-off}" -w /repo python:3.13.18-slim-trixie \
     python scripts/smoke.py --base "https://${SITE_ADDRESS}" --ca /ca.crt
 else
-  python3 scripts/smoke.py --base "https://${SITE_ADDRESS}" --gate
+  GATE_MODE="${GATE_MODE:-off}" python3 scripts/smoke.py --base "https://${SITE_ADDRESS}"
 fi
 
 echo
 echo "Deployed: https://${SITE_ADDRESS}"
-echo "Site gate user: ${GATE_USER:-demo}  password: secrets/gate_password"
+echo "Site gate: ${GATE_MODE:-off} (GATE_MODE=on to enable; user ${GATE_USER:-demo}, password secrets/gate_password)"
 echo "App logins: secrets/seed_*_password  | Grafana: /soc/ (admin, secrets/grafana_admin_password)"
